@@ -47,18 +47,36 @@ def make_vendor(folder, form, gst, pan, bank):
     make_pdf(out / "bank_proof.pdf", "Bank Account Proof", bank)
 
 
-pan = "AAKCK0000K"                      # 4th letter C = company
-gstin = "29" + pan + "1Z"               # 29 = Karnataka
-gstin += gstin_check_character(gstin)
-make_vendor(
-    "1_all_good",
-    form={"legal_name": "Kaveri Office Furniture Pvt. Ltd.", "pan": pan, "gstin": gstin,
-          "account_number": "000011112222", "ifsc": "SPEC0000001"},
-    gst=[("Legal name", "Kaveri Office Furniture Private Limited"), ("Trade name", "Kaveri Furniture"),
-         ("GSTIN", gstin), ("Status", "Active"), ("State", "Karnataka")],
-    pan=[("Name", "KAVERI OFFICE FURNITURE PRIVATE LIMITED"), ("PAN", pan)],
-    bank=[("Bank", "Specimen Bank, Bengaluru"), ("Account holder", "KAVERI OFFICE FURNITURE PVT LTD"),
-          ("Account number", "0000 1111 2222"), ("IFSC", "SPEC0000001")],
-)
-registry = {gstin: {"legal_name": "Kaveri Office Furniture Private Limited", "status": "Active"}}
+registry = {}
+
+
+def make_company(folder, name, short_name, trade_name, state_code, state, city, pan, account, holder=None,
+                 status="Active"):
+    """A company vendor. Pass holder to put the bank account in someone else's name."""
+    gstin = state_code + pan + "1Z"
+    gstin += gstin_check_character(gstin)
+    spaced = " ".join(account[i:i + 4] for i in range(0, len(account), 4))
+    make_vendor(
+        folder,
+        form={"legal_name": short_name, "pan": pan, "gstin": gstin, "account_number": account,
+              "ifsc": "SPEC0000001"},
+        # The certificate always says Active. Only the registry knows about a cancellation.
+        gst=[("Legal name", name), ("Trade name", trade_name), ("GSTIN", gstin), ("Status", "Active"),
+             ("State", state)],
+        pan=[("Name", name.upper()), ("PAN", pan)],
+        bank=[("Bank", f"Specimen Bank, {city}"),
+              ("Account holder", holder or name.upper().replace("PRIVATE LIMITED", "PVT LTD")),
+              ("Account number", spaced), ("IFSC", "SPEC0000001")],
+    )
+    registry[gstin] = {"legal_name": name, "status": status}
+
+
+# The PAN's 4th letter is C for a company. The 5th is the first letter of its name.
+make_company("1_all_good", "Kaveri Office Furniture Private Limited", "Kaveri Office Furniture Pvt. Ltd.",
+             "Kaveri Furniture", "29", "Karnataka", "Bengaluru", "AAKCK0000K", "000011112222")
+make_company("3_personal_account", "ABC Interiors Private Limited", "ABC Interiors Pvt. Ltd.",
+             "ABC Interiors", "36", "Telangana", "Hyderabad", "AABCA0000B", "000033334444",
+             holder="RAMESH KUMAR SHARMA")
+make_company("x_cancelled_gst", "Deccan Paper Supplies Private Limited", "Deccan Paper Supplies Pvt. Ltd.",
+             "Deccan Paper", "27", "Maharashtra", "Pune", "AAHCD0000D", "000055556666", status="Cancelled")
 (HERE / "mock_registry.json").write_text(json.dumps(registry, indent=2))

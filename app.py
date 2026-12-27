@@ -6,11 +6,15 @@ from pathlib import Path
 
 import streamlit as st
 
-from checks import DOC_LABELS, check_documents, compare_documents, decide
+from checks import DOC_LABELS, check_documents, compare_documents, decide, vendor_message
 from reader import ReadError, read_document
 
 HERE = Path(__file__).parent
-SAMPLES = {"Scenario 1: All good (Kaveri Office Furniture)": HERE / "samples" / "1_all_good"}
+SAMPLES = {
+    "Scenario 1: All good (Kaveri Office Furniture)": HERE / "samples" / "1_all_good",
+    "Scenario 3: Company with a personal account (ABC Interiors)": HERE / "samples" / "3_personal_account",
+    "Extra test: Cancelled GST registration (Deccan Paper)": HERE / "samples" / "x_cancelled_gst",
+}
 FORM_FIELDS = {"legal_name": "Legal name", "pan": "PAN", "gstin": "GSTIN",
                "account_number": "Bank account number", "ifsc": "IFSC"}
 
@@ -92,17 +96,24 @@ registry = json.loads((HERE / "mock_registry.json").read_text())
 with st.status("3. Check", expanded=True) as box:
     first = check_documents(form, docs, registry)
     show(first)
-    box.update(label=f"3. Check: {sum(c.passed for c in first)} of {len(first)} passed", state="complete")
+    box.update(label=f"3. Check: {sum(c.passed for c in first)} of {len(first)} passed", state="complete",
+               expanded=not all(c.passed for c in first))
 
 # ---------- step 4: compare ----------
 with st.status("4. Compare", expanded=True) as box:
     second = compare_documents(form, docs)
     show(second)
-    box.update(label=f"4. Compare: {sum(c.passed for c in second)} of {len(second)} passed", state="complete")
+    box.update(label=f"4. Compare: {sum(c.passed for c in second)} of {len(second)} passed", state="complete",
+               expanded=not all(c.passed for c in second))
 
 # ---------- step 6: decide ----------
-decision, reasons = decide(first + second)
+decision = decide(first + second)
 st.subheader("Decision")
-text = f"**{decision}**\n\n" + "\n".join(f"- {r}" for r in reasons)
-(st.success if decision == "APPROVED" else st.warning)(text)
+text = f"**{decision.status}** · {decision.next_step}\n\n" + "\n".join(f"- {r}" for r in decision.reasons)
+{"APPROVED": st.success, "PENDING": st.warning, "REJECTED": st.error}[decision.status](text)
+
+# ---------- step 9: reply ----------
+st.subheader("Message to the vendor")
+st.caption("Draft only. This demo doesn't send emails.")
+st.code(vendor_message(form["legal_name"], decision, first + second), language=None, wrap_lines=True)
 st.caption(f"Finished in {time.time() - started:.1f} seconds. AI read the documents; fixed rules made the decision.")

@@ -1,4 +1,4 @@
-"""STEPS 3, 4 and 6: CHECK, COMPARE, DECIDE. Plain rules, no AI.
+"""STEPS 3, 4, 6 and 9: CHECK, COMPARE, DECIDE, REPLY. Plain rules, no AI.
 
 The same input always gives the same decision, and every decision has reasons.
 """
@@ -16,6 +16,9 @@ class Check:
     name: str
     passed: bool
     detail: str
+    # If this check fails: who acts next, and what do we ask the vendor for?
+    owner: str = "vendor"   # "vendor", "reviewer" or "reject"
+    fix: str = ""
 
 
 # ---------- small helpers ----------
@@ -56,38 +59,47 @@ def valid_gstin(gstin):
 def check_documents(form, docs, registry):
     results = []
 
-    def add(name, passed, detail):
-        results.append(Check("Check", name, bool(passed), detail))
+    def add(name, passed, detail, fix, owner="vendor"):
+        results.append(Check("Check", name, bool(passed), detail, owner, fix))
 
-    missing = [f"form: {k}" for k, v in form.items() if not (v or "").strip()]
+    missing = [f"form {k.replace('_', ' ')}" for k, v in form.items() if not (v or "").strip()]
     for kind, fields in docs.items():
         for key, value in fields.items():
             if not (value or "").strip() and key != "trade_name":  # trade name is optional
-                missing.append(f"{DOC_LABELS[kind]}: {key}")
+                missing.append(f"{DOC_LABELS[kind]} {key.replace('_', ' ')}")
     add("Nothing is missing", not missing,
-        "All required fields are present" if not missing else "Missing " + ", ".join(missing))
+        "All required fields are present" if not missing else "Missing " + ", ".join(missing),
+        "Send the missing or unreadable details: " + ", ".join(missing) + ".")
 
     wrong = [DOC_LABELS[k] for k, f in docs.items() if f["document_type"] != k]
     add("Right documents attached", not wrong,
-        "Each file is the document we asked for" if not wrong else "Wrong file given for " + ", ".join(wrong))
+        "Each file is the document we asked for" if not wrong else "Wrong file given for " + ", ".join(wrong),
+        "Attach the correct file for: " + ", ".join(wrong) + ".")
 
     pan = clean_id(docs["pan"]["pan"])
     gstin = clean_id(docs["gst_certificate"]["gstin"])
     holder = HOLDER_TYPES.get(pan[3:4], "an unknown type")
     add("PAN format is valid", valid_pan(pan),
-        f"4th letter '{pan[3:4]}' means the holder is {holder}" if valid_pan(pan) else f"'{pan}' is not a valid PAN")
+        f"4th letter '{pan[3:4]}' means the holder is {holder}" if valid_pan(pan) else f"'{pan}' is not a valid PAN",
+        "Check your PAN and send a clear copy.")
     add("GSTIN format is valid", valid_gstin(gstin),
-        "Format and check character are correct" if valid_gstin(gstin) else f"'{gstin}' fails the GSTIN check")
+        "Format and check character are correct" if valid_gstin(gstin) else f"'{gstin}' fails the GSTIN check",
+        "Check your GSTIN and send a clear copy of the GST certificate.")
     add("PAN sits inside the GSTIN", pan and gstin[2:12] == pan,
-        f"GSTIN contains '{gstin[2:12]}', PAN is '{pan}'")
+        f"GSTIN contains '{gstin[2:12]}', PAN is '{pan}'",
+        "Send a PAN and GST certificate that belong to the same business.")
 
     record = registry.get(gstin)
+    name = "GSTIN is active in the registry"
     if not record:
-        add("GSTIN is active in the registry", False, "GSTIN not found in the mock registry")
+        add(name, False, "GSTIN not found in the mock registry", "Check that your GSTIN is correct.")
+    elif record["status"] != "Active":
+        # The certificate may still look fine, so we trust the registry over the PDF.
+        add(name, False, f"Mock registry says this registration is {record['status']}",
+            "Your GST registration is not active. You can apply again once it is.", owner="reject")
     else:
         same = clean_name(record["legal_name"]) == clean_name(docs["gst_certificate"]["legal_name"])
-        add("GSTIN is active in the registry", record["status"] == "Active" and same,
-            f"Mock registry: {record['legal_name']}, {record['status']}")
+        add(name, same, f"Mock registry: {record['legal_name']}, {record['status']}", "", owner="reviewer")
     return results
 
 
@@ -95,25 +107,69 @@ def check_documents(form, docs, registry):
 def compare_documents(form, docs):
     results = []
 
-    def same(name, clean, label_a, a, label_b, b):
+    def same(name, clean, label_a, a, label_b, b, fix, owner="vendor"):
         passed = bool(clean(a)) and clean(a) == clean(b)
-        results.append(Check("Compare", name, passed, f"{label_a}: {a or 'missing'} | {label_b}: {b or 'missing'}"))
+        detail = f"{label_a}: {a or 'missing'} | {label_b}: {b or 'missing'}"
+        # A missing value is already requested by "Nothing is missing", so don't ask twice.
+        results.append(Check("Compare", name, passed, detail, owner, fix if a and b else ""))
 
     gst, pan, bank = docs["gst_certificate"], docs["pan"], docs["bank_proof"]
-    same("Form and GST certificate names match", clean_name, "Form", form["legal_name"], "GST", gst["legal_name"])
-    same("PAN and GST certificate names match", clean_name, "PAN", pan["name"], "GST", gst["legal_name"])
-    same("Bank account belongs to the vendor", clean_name, "Bank", bank["account_holder"], "GST", gst["legal_name"])
-    same("PAN matches the form", clean_id, "Form", form["pan"], "PAN", pan["pan"])
-    same("GSTIN matches the form", clean_id, "Form", form["gstin"], "GST", gst["gstin"])
-    same("Account number matches the form", clean_id, "Form", form["account_number"], "Bank", bank["account_number"])
-    same("IFSC matches the form", clean_id, "Form", form["ifsc"], "Bank", bank["ifsc"])
+    same("Form and GST certificate names match", clean_name, "Form", form["legal_name"], "GST", gst["legal_name"],
+         "Use the exact legal name from your GST certificate on the form.")
+    same("PAN and GST certificate names match", clean_name, "PAN", pan["name"], "GST", gst["legal_name"],
+         "Send a PAN and GST certificate in the same legal name.")
+
+    # One person can trade under a shop name, so a person's mismatch needs a human (scenario 2).
+    # A company is separate from its owners, so its money must go to the company's own account (scenario 3).
+    is_person = clean_id(pan["pan"])[3:4] == "P"
+    same("Bank account belongs to the vendor", clean_name, "Bank", bank["account_holder"], "GST", gst["legal_name"],
+         f"Send bank proof for an account in the name of {gst['legal_name']}. "
+         f"The account you sent is in the name of {bank['account_holder']}.",
+         owner="reviewer" if is_person else "vendor")
+
+    same("PAN matches the form", clean_id, "Form", form["pan"], "PAN", pan["pan"],
+         "The PAN on your form and document differ. Tell us which is correct.")
+    same("GSTIN matches the form", clean_id, "Form", form["gstin"], "GST", gst["gstin"],
+         "The GSTIN on your form and certificate differ. Tell us which is correct.")
+    same("Account number matches the form", clean_id, "Form", form["account_number"], "Bank", bank["account_number"],
+         "The account number on your form and bank proof differ. Send matching details.")
+    same("IFSC matches the form", clean_id, "Form", form["ifsc"], "Bank", bank["ifsc"],
+         "The IFSC on your form and bank proof differ. Send matching details.")
     return results
 
 
 # ---------- step 6: decide ----------
+@dataclass
+class Decision:
+    status: str       # APPROVED, PENDING or REJECTED
+    next_step: str    # who acts next
+    reasons: list
+
+
 def decide(checks):
-    """Approve only when every check passes. Anything else waits."""
+    """Approve only when every check passes. If several fail, the most serious one wins."""
     failed = [c for c in checks if not c.passed]
     if checks and not failed:
-        return "APPROVED", [f"All {len(checks)} checks passed"]
-    return "PENDING", [f"{c.name}: {c.detail}" for c in failed]
+        return Decision("APPROVED", "Ready to pay", [f"All {len(checks)} checks passed"])
+    reasons = [f"Failed check: \"{c.name}\" ({c.detail})" for c in failed]
+    owners = {c.owner for c in failed}
+    if "reject" in owners:
+        return Decision("REJECTED", "Case closed", reasons)
+    if "reviewer" in owners:
+        return Decision("PENDING", "Waiting for our reviewer", reasons)
+    return Decision("PENDING", "Waiting for the vendor", reasons)
+
+
+# ---------- step 9: reply ----------
+def vendor_message(vendor, decision, checks):
+    """Built from fixed text, so it can only ask for what actually failed."""
+    if decision.status == "APPROVED":
+        body = "Your onboarding is complete. No action is needed."
+    elif decision.next_step == "Waiting for our reviewer":
+        body = "Our team is reviewing your documents. No action is needed for now, and we'll contact you if it is."
+    else:
+        fixes = "\n".join(f"- {c.fix}" for c in checks if not c.passed and c.fix)
+        intro = ("We can't onboard you at the moment." if decision.status == "REJECTED"
+                 else "We need the following before we can finish your onboarding:")
+        body = f"{intro}\n\n{fixes}"
+    return f"Hello {vendor or 'there'},\n\n{body}\n\nVendor Onboarding Team"
