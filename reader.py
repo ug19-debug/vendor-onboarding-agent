@@ -4,15 +4,24 @@ The AI reads one document at a time and returns the fields it can see.
 It never sees the other documents, so it can't "helpfully" make names match.
 It never decides anything: checks.py does that.
 """
+import io
+import json
 from typing import Literal, Optional
 
 from google import genai
-from google.genai import errors, types
+from google.genai import types
+from groq import Groq
 from pydantic import BaseModel, Field, ValidationError
+from pypdf import PdfReader
 
-# If the first model is busy or unavailable, try the second.
-MODELS = ["gemini-3.8-flash", "gemini-3.6-flash"]
-TIMEOUT_SECONDS = 20  # per model, so one document can never hang for minutes
+# Tried in this order until one works. AI services do get overloaded, so there are
+# two different companies here: if Google is down, Groq can still read the document.
+MODELS = [
+    ("gemini", "gemini-3.5-flash-lite"),
+    ("groq", "openai/gpt-oss-20b"),
+    ("gemini", "gemini-3.8-flash"),
+]
+TIMEOUT_SECONDS = 12  # per model, so one document can never hang for minutes
 
 DocType = Literal["gst_certificate", "pan", "bank_proof", "other"]
 
@@ -49,29 +58,58 @@ class ReadError(Exception):
     """The AI could not read the document, so the run must stop."""
 
 
-def read_document(kind: str, pdf: bytes, api_key: str):
+def ask_gemini(model, schema, pdf, api_key):
+    """Gemini looks at the PDF itself, so it can also read scans."""
+    client = genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=TIMEOUT_SECONDS * 1000))
+    response = client.models.generate_content(
+        model=model,
+        contents=[types.Part.from_bytes(data=pdf, mime_type="application/pdf"), PROMPT],
+        config=types.GenerateContentConfig(
+            response_mime_type="application/json",
+            response_json_schema=schema.model_json_schema(),
+        ),
+    )
+    return response.text or ""
+
+
+def ask_groq(model, schema, pdf, api_key):
+    """This Groq model reads text only, so it needs a PDF with real text, not a scan."""
+    text = "\n".join(page.extract_text() or "" for page in PdfReader(io.BytesIO(pdf)).pages).strip()
+    if not text:
+        raise ReadError("no text in this PDF (probably a scan)")
+    properties = {}
+    for name, details in schema.model_json_schema()["properties"].items():
+        if "enum" in details:
+            properties[name] = {"type": "string", "enum": details["enum"]}
+        else:
+            properties[name] = {"type": ["string", "null"], "description": details["description"]}
+    client = Groq(api_key=api_key, timeout=TIMEOUT_SECONDS, max_retries=0)
+    response = client.chat.completions.create(
+        model=model,
+        messages=[{"role": "system", "content": PROMPT}, {"role": "user", "content": text}],
+        response_format={"type": "json_schema", "json_schema": {
+            "name": "document_fields", "strict": True,
+            "schema": {"type": "object", "properties": properties,
+                       "required": list(properties), "additionalProperties": False}}},
+    )
+    return response.choices[0].message.content or ""
+
+
+def read_document(kind: str, pdf: bytes, keys: dict):
     """Return (fields, model_used). Raises ReadError instead of inventing data."""
     schema = SCHEMAS[kind]
-    client = genai.Client(api_key=api_key,
-                          http_options=types.HttpOptions(timeout=TIMEOUT_SECONDS * 1000))
     problems = []
-    for model in MODELS:
+    for company, model in MODELS:
+        if not keys.get(company):
+            continue  # no key for this company, so skip it
+        ask = ask_gemini if company == "gemini" else ask_groq
         try:
-            response = client.models.generate_content(
-                model=model,
-                contents=[types.Part.from_bytes(data=pdf, mime_type="application/pdf"), PROMPT],
-                config=types.GenerateContentConfig(
-                    response_mime_type="application/json",
-                    response_json_schema=schema.model_json_schema(),
-                    # Copying text needs little reasoning, so ask for less to go faster.
-                    thinking_config=types.ThinkingConfig(thinking_level="low"),
-                ),
-            )
-            return schema.model_validate_json(response.text or ""), model
-        except errors.APIError as e:
-            problems.append(f"{model}: {getattr(e, 'code', '')} {e.message or e}")
+            return schema.model_validate_json(ask(model, schema, pdf, keys[company])), model
         except ValidationError:
             problems.append(f"{model}: the answer was not in the expected format")
-        except Exception as e:  # network problems, timeouts
-            problems.append(f"{model}: {type(e).__name__}")
+        except ReadError as e:
+            problems.append(f"{model}: {e}")
+        except Exception as e:  # overloaded, over the limit, bad key, timeout, no network
+            code = getattr(e, "code", None) or getattr(e, "status_code", None) or ""
+            problems.append(f"{model}: {type(e).__name__} {code}".strip())
     raise ReadError("; ".join(problems))
