@@ -1,3 +1,99 @@
+"""The screen. It runs each step in order and shows what happened."""
+import json
+import time
+from pathlib import Path
+
 import streamlit as st
-st.title("Vendor Onboarding Agent")
-st.write("It's live!")
+
+from checks import DOC_LABELS, check_documents, compare_documents, decide
+from reader import ReadError, read_document
+
+HERE = Path(__file__).parent
+SAMPLES = {"Scenario 1: All good (Kaveri Office Furniture)": HERE / "samples" / "1_all_good"}
+FORM_FIELDS = {"legal_name": "Legal name", "pan": "PAN", "gstin": "GSTIN",
+               "account_number": "Bank account number", "ifsc": "IFSC"}
+
+st.set_page_config(page_title="PS-2 · Vendor Onboarding Agent", page_icon="🗂️", layout="wide")
+st.title("PS-2 · Vendor Onboarding Agent")
+st.write("Do all these documents belong to the same business?")
+st.caption("Fictional vendors and specimen documents only. GSTINs are checked against a mock registry, "
+           "not the real GST portal.")
+
+# ---------- step 1: receive ----------
+source = st.radio("Vendor submission", ["Use a sample vendor", "Upload my own"], horizontal=True)
+left, right = st.columns(2)
+files = {}
+if source == "Use a sample vendor":
+    folder = SAMPLES[left.selectbox("Sample", list(SAMPLES))]
+    form = json.loads((folder / "form.json").read_text())
+    files = {kind: (folder / f"{kind}.pdf").read_bytes() for kind in DOC_LABELS}
+    left.table({"Form field": list(FORM_FIELDS.values()), "Vendor wrote": [form[k] for k in FORM_FIELDS]})
+    right.write("Documents attached")
+    for kind, label in DOC_LABELS.items():
+        right.download_button(f"Open {label}", files[kind], f"{kind}.pdf", "application/pdf")
+else:
+    form = {key: left.text_input(label) for key, label in FORM_FIELDS.items()}
+    for kind, label in DOC_LABELS.items():
+        upload = right.file_uploader(f"{label} (PDF)", type="pdf", key=kind)
+        if upload:
+            files[kind] = upload.getvalue()
+
+ready = len(files) == len(DOC_LABELS)
+if not ready:
+    st.info("Attach all three documents to run the agent.")
+if not st.button("Run agent", type="primary", disabled=not ready):
+    st.stop()
+
+
+def show(checks):
+    for c in checks:
+        st.write(f"{'✅' if c.passed else '⚠️'} **{c.name}**")
+        st.caption(c.detail.replace("$", r"\$"))
+
+
+started = time.time()
+st.subheader("Live run")
+with st.status("1. Receive", expanded=False) as box:
+    st.write(f"Form and {len(files)} documents received")
+    box.update(label="1. Receive: submission received", state="complete")
+
+# ---------- step 2: read ----------
+docs = {}
+with st.status("2. Read: AI is reading each document separately", expanded=True) as box:
+    try:
+        api_key = st.secrets["GEMINI_API_KEY"]
+    except Exception:
+        box.update(label="2. Read: failed", state="error")
+        st.error("No GEMINI_API_KEY found in the app's secrets. No decision was made.")
+        st.stop()
+    for kind, label in DOC_LABELS.items():
+        try:
+            result, model = read_document(kind, files[kind], api_key)
+        except ReadError as problem:
+            box.update(label="2. Read: failed", state="error")
+            st.error(f"The AI could not read the {label}, so no decision was made. ({problem})")
+            st.stop()
+        docs[kind] = result.model_dump()
+        st.write(f"**{label}** (read by {model})")
+        st.json(docs[kind])
+    box.update(label="2. Read: 3 documents read", state="complete", expanded=False)
+
+# ---------- step 3: check ----------
+registry = json.loads((HERE / "mock_registry.json").read_text())
+with st.status("3. Check", expanded=True) as box:
+    first = check_documents(form, docs, registry)
+    show(first)
+    box.update(label=f"3. Check: {sum(c.passed for c in first)} of {len(first)} passed", state="complete")
+
+# ---------- step 4: compare ----------
+with st.status("4. Compare", expanded=True) as box:
+    second = compare_documents(form, docs)
+    show(second)
+    box.update(label=f"4. Compare: {sum(c.passed for c in second)} of {len(second)} passed", state="complete")
+
+# ---------- step 6: decide ----------
+decision, reasons = decide(first + second)
+st.subheader("Decision")
+text = f"**{decision}**\n\n" + "\n".join(f"- {r}" for r in reasons)
+(st.success if decision == "APPROVED" else st.warning)(text)
+st.caption(f"Finished in {time.time() - started:.1f} seconds. AI read the documents; fixed rules made the decision.")
