@@ -60,24 +60,27 @@ with st.status("1. Receive", expanded=False) as box:
 
 # ---------- step 2: read ----------
 docs = {}
-with st.status("2. Read: AI is reading 3 documents (stops itself if Gemini is stuck)", expanded=True) as box:
+with st.status("2. Read: AI is reading 3 documents", expanded=True) as box:
     try:
-        api_key = st.secrets["GEMINI_API_KEY"]
-    except Exception:
+        keys = {"gemini": st.secrets.get("GEMINI_API_KEY"), "groq": st.secrets.get("GROQ_API_KEY")}
+    except Exception:  # no secrets file at all
+        keys = {}
+    if not any(keys.values()):
         box.update(label="2. Read: failed", state="error")
-        st.error("No GEMINI_API_KEY found in the app's secrets. No decision was made.")
+        st.error("No AI key found in the app's secrets. No decision was made.")
         st.stop()
     # Read all three at the same time. Each call still sees only its own document.
     read_started = time.time()
     with ThreadPoolExecutor(max_workers=len(DOC_LABELS)) as pool:
-        jobs = {pool.submit(read_document, kind, files[kind], api_key): kind for kind in DOC_LABELS}
+        jobs = {pool.submit(read_document, kind, files[kind], keys): kind for kind in DOC_LABELS}
         for job in as_completed(jobs):
             kind = jobs[job]
             try:
                 result, model = job.result()
             except ReadError as problem:
                 box.update(label="2. Read: failed", state="error")
-                st.error(f"The AI could not read the {DOC_LABELS[kind]}, so no decision was made. ({problem})")
+                st.error(f"The AI could not read the {DOC_LABELS[kind]}, "
+                         f"so no decision was made. Please run it again in a minute. ({problem})")
                 st.stop()
             docs[kind] = result.model_dump()
             st.write(f"**{DOC_LABELS[kind]}** ({time.time() - read_started:.1f}s, {model})")
