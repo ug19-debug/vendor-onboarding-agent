@@ -12,6 +12,7 @@ from pydantic import BaseModel, Field, ValidationError
 
 # If the first model is busy or unavailable, try the second.
 MODELS = ["gemini-3.8-flash", "gemini-3.6-flash"]
+TIMEOUT_SECONDS = 20  # per model, so one document can never hang for minutes
 
 DocType = Literal["gst_certificate", "pan", "bank_proof", "other"]
 
@@ -51,8 +52,9 @@ class ReadError(Exception):
 def read_document(kind: str, pdf: bytes, api_key: str):
     """Return (fields, model_used). Raises ReadError instead of inventing data."""
     schema = SCHEMAS[kind]
-    client = genai.Client(api_key=api_key)
-    problem = ""
+    client = genai.Client(api_key=api_key,
+                          http_options=types.HttpOptions(timeout=TIMEOUT_SECONDS * 1000))
+    problems = []
     for model in MODELS:
         try:
             response = client.models.generate_content(
@@ -61,13 +63,15 @@ def read_document(kind: str, pdf: bytes, api_key: str):
                 config=types.GenerateContentConfig(
                     response_mime_type="application/json",
                     response_json_schema=schema.model_json_schema(),
+                    # Copying text needs little reasoning, so ask for less to go faster.
+                    thinking_config=types.ThinkingConfig(thinking_level="low"),
                 ),
             )
             return schema.model_validate_json(response.text or ""), model
         except errors.APIError as e:
-            problem = f"{model}: {getattr(e, 'code', '')} {e.message or e}"
+            problems.append(f"{model}: {getattr(e, 'code', '')} {e.message or e}")
         except ValidationError:
-            problem = f"{model}: the answer was not in the expected format"
+            problems.append(f"{model}: the answer was not in the expected format")
         except Exception as e:  # network problems, timeouts
-            problem = f"{model}: {type(e).__name__}"
-    raise ReadError(problem)
+            problems.append(f"{model}: {type(e).__name__}")
+    raise ReadError("; ".join(problems))
