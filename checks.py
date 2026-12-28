@@ -9,6 +9,24 @@ DOC_LABELS = {"gst_certificate": "GST certificate", "pan": "PAN", "bank_proof": 
 HOLDER_TYPES = {"P": "a person", "C": "a company", "F": "a firm or LLP", "H": "a family (HUF)",
                 "T": "a trust", "A": "an association"}
 
+# What to call it when a check fails.
+PROBLEMS = {
+    "Nothing is missing": "Some details are missing",
+    "Right documents attached": "Wrong document attached",
+    "PAN format is valid": "The PAN isn't valid",
+    "GSTIN format is valid": "The GSTIN isn't valid",
+    "PAN sits inside the GSTIN": "The PAN and GSTIN don't belong together",
+    "GSTIN is active in the registry": "The GST registry doesn't confirm this vendor",
+    "Form and GST certificate names match": "The form and GST certificate names differ",
+    "PAN and GST certificate names match": "The PAN and GST certificate names differ",
+    "Bank account belongs to the vendor": "The bank account is in a different name",
+    "PAN matches the form": "The PAN differs from the form",
+    "GSTIN matches the form": "The GSTIN differs from the form",
+    "Account number matches the form": "The account number differs from the form",
+    "IFSC matches the form": "The IFSC differs from the form",
+    "Bank account hasn't changed since last time": "The bank account changed since last time",
+}
+
 
 @dataclass
 class Check:
@@ -187,7 +205,7 @@ def decide(checks):
         return Decision("APPROVED", "Ready to pay", [f"All {len(checks)} checks passed"])
     # Leave out checks that failed only because something else is missing.
     main = [c for c in failed if c.fix or c.question] or failed
-    reasons = [f"Failed check: \"{c.name}\" ({c.detail})" for c in main]
+    reasons = [f"{PROBLEMS[c.name]}. {c.detail}" for c in main]
     owners = {c.owner for c in failed}
     if "reject" in owners:
         return Decision("REJECTED", "Case closed", reasons)

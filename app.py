@@ -2,12 +2,14 @@
 import json
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import streamlit as st
 
 from checks import (DOC_LABELS, HOLDER_TYPES, REVIEW_CHOICES, apply_review, check_documents, clean_id,
                     compare_documents, decide, open_questions, vendor_message)
+from history import add_event, failed_run, is_replaced, summary, to_csv, why
 from memory import complete, look_back, remember
 from reader import ReadError, one_time_words, read_document
 from rules import CONDITIONS, VENDOR_TYPES, Rule, apply_rules, facts_about, propose_conditions
@@ -29,6 +31,13 @@ FORM_FIELDS = {"legal_name": "Legal name", "pan": "PAN", "gstin": "GSTIN",
                "account_number": "Bank account number", "ifsc": "IFSC"}
 
 
+INDIA = timezone(timedelta(hours=5, minutes=30))
+
+
+def clock():
+    return datetime.now(INDIA).strftime("%d %b, %H:%M:%S")
+
+
 def ai_keys():
     try:
         return {"gemini": st.secrets.get("GEMINI_API_KEY"), "groq": st.secrets.get("GROQ_API_KEY")}
@@ -44,11 +53,11 @@ def forget_run():
 
 def receive():
     source = st.radio("Vendor submission", ["Use a sample vendor", "Upload my own"], horizontal=True,
-                      on_change=forget_run)
+                      on_change=forget_run, key="source")
     left, right = st.columns(2)
     files = {}
     if source == "Use a sample vendor":
-        folder = HERE / "samples" / SAMPLES[left.selectbox("Sample", list(SAMPLES), on_change=forget_run)]
+        folder = HERE / "samples" / SAMPLES[left.selectbox("Sample", list(SAMPLES), on_change=forget_run, key="sample")]
         form = json.loads((folder / "form.json").read_text())
         files = {kind: (folder / f"{kind}.pdf").read_bytes() for kind in DOC_LABELS}
         left.table({"Form field": list(FORM_FIELDS.values()), "Vendor wrote": [form[k] for k in FORM_FIELDS]})
@@ -103,6 +112,7 @@ def run_agent(form, files):
         if not any(keys.values()):
             box.update(label="2. Read: failed", state="error")
             st.error("No AI key found in the app's secrets. No decision was made.")
+            log_failure(form, "No AI key found")
             return None
         # Read all three at the same time. Each call still sees only its own document.
         with ThreadPoolExecutor(max_workers=len(DOC_LABELS)) as pool:
@@ -115,6 +125,7 @@ def run_agent(form, files):
                     box.update(label="2. Read: failed", state="error")
                     st.error(f"The AI could not read the {DOC_LABELS[kind]}, so no decision was made. "
                              f"Please run it again in a minute. ({problem})")
+                    log_failure(form, f"The AI could not read the {DOC_LABELS[kind]}")
                     return None
                 reads[kind] = {"fields": fields.model_dump(), "model": model, "seconds": time.time() - started}
                 show_read(kind, reads[kind])
@@ -149,7 +160,15 @@ def run_agent(form, files):
             "earlier": earlier, "facts": facts, "notes": notes, "lesson": None, "decision": decide(checks), "review": None,
             "read_seconds": read_seconds, "seconds": time.time() - started}
     remember_submission(run)
+    run["log"] = []
+    add_event(run, clock(), "Agent", f"{run['decision'].status}: {run['decision'].next_step}. {why(run)}")
+    st.session_state["history"].append(run)
     return run
+
+
+def log_failure(form, problem):
+    """A run that didn't finish is history too."""
+    st.session_state["history"].append(failed_run(form, clean_id(form["gstin"]), problem, clock()))
 
 
 def remember_submission(run):
@@ -218,6 +237,8 @@ def review_screen(run):
         else:
             run["review"] = {"choice": choice, "reason": reason.strip(), "request": request.strip()}
             run["decision"] = apply_review(choice, reason.strip(), run["checks"])
+            called_note = " after calling a number on file" if bank_changed and choice == "Approve this vendor" else ""
+            add_event(run, clock(), "Reviewer", f"{choice}{called_note}. Note: {reason.strip()}")
             on_file = st.session_state["submissions"].get(run["vendor_id"])
             if on_file and request:
                 on_file["asked_for"] = request.strip()
@@ -266,6 +287,7 @@ def learning_screen(run):
         number = st.session_state["next_rule"]
         st.session_state["next_rule"] += 1
         rules.append(Rule(number, chosen, run["form"]["legal_name"], run["review"]["reason"]))
+        add_event(run, clock(), "Reviewer", f"Approved Rule {number}")
         lesson["status"] = f"Rule {number} is active. Run another vendor to see the agent use it."
         st.rerun()
     if right.button("Don't learn from this"):
@@ -291,10 +313,10 @@ def rules_panel():
         st.caption("Rules can only answer questions the agent would ask a human. They can't clear anything "
                    "the vendor must fix, a rejected vendor, or a changed bank account.")
         if st.button("Reset demo"):
-            for key in ("rules", "next_rule", "run", "submissions"):
+            for key in ("rules", "next_rule", "run", "submissions", "history", "opened"):
                 st.session_state.pop(key, None)
             st.rerun()
-        st.caption("Rules last for this browser session only.")
+        st.caption("Rules and history last for this browser session only.")
 
 
 # ---------- steps 6 and 9: decision and reply ----------
@@ -303,6 +325,9 @@ def show_result(run):
     st.subheader("Decision")
     text = f"**{decision.status}** · {decision.next_step}\n\n" + "\n".join(f"- {r}" for r in decision.reasons)
     {"APPROVED": st.success, "PENDING": st.warning, "REJECTED": st.error}[decision.status](text)
+    if is_replaced(run, st.session_state["history"]):
+        st.info("This vendor has sent a newer submission, so this one is closed. Open the newer one to act on it.")
+        return
     if decision.next_step == "Waiting for our reviewer":
         review_screen(run)
     if run["lesson"]:
@@ -318,7 +343,92 @@ def show_result(run):
     st.caption(f"Agent finished in {run['seconds']:.1f} seconds. AI read the documents; {decided_by} made the decision.")
 
 
+# ---------- the dashboard ----------
+ICONS = {"APPROVED": "🟢", "PENDING": "🟡", "REJECTED": "🔴", "NOT DECIDED": "⚪"}
+
+
+def open_run(run_id):
+    st.session_state["opened"] = run_id
+
+
+def dashboard():
+    history = st.session_state["history"]
+    opened = next((r for r in history if r["id"] == st.session_state.get("opened")), None)
+    if opened:
+        show_opened(opened)
+        return
+    if not history:
+        st.info("No runs yet. Go to **Run agent**, pick a sample vendor and run it. Every run is recorded here.")
+        return
+
+    numbers = summary(history)
+    st.subheader("Vendors")
+    st.caption("Each vendor counts once, by their latest submission.")
+    for column, (label, value) in zip(st.columns(4), numbers["vendors"].items()):
+        column.metric(label, value, border=True)
+    st.subheader("How the agent is doing")
+    for column, (label, value) in zip(st.columns(4), numbers["agent"].items()):
+        column.metric(label, value, border=True)
+
+    st.subheader("All runs")
+    show = st.selectbox("Show", ["Everything", "Waiting for our reviewer", "Waiting for the vendor",
+                                 "APPROVED", "REJECTED", "NOT DECIDED"])
+    widths = [1.3, 2, 2, 3.6, 0.9]
+    for column, title in zip(st.columns(widths), ["Time", "Vendor", "Status", "Why", ""]):
+        column.caption(title)
+    shown = 0
+    for run in reversed(history):
+        replaced = is_replaced(run, history)
+        next_step = "Replaced by a newer submission" if replaced else run["decision"].next_step
+        if show not in ("Everything", next_step) and (replaced or show != run["decision"].status):
+            continue
+        shown += 1
+        with st.container(border=True):
+            when, vendor, status, reason, button = st.columns(widths, vertical_alignment="center")
+            when.write(run["log"][0]["time"])
+            vendor.write(f"**{run['form']['legal_name'] or 'No name given'}**")
+            status.write(f"{ICONS[run['decision'].status]} **{run['decision'].status}**")
+            status.caption(next_step)
+            reason.write(why(run))
+            button.button("Open", key=f"open{run['id']}", on_click=open_run, args=(run["id"],))
+    if not shown:
+        st.write("No runs match this filter.")
+    st.download_button("Download history (CSV)", to_csv(history), "vendor_onboarding_history.csv", "text/csv")
+
+
+def show_opened(run):
+    st.button("← Back to all runs", on_click=open_run, args=(None,))
+    st.header(run["form"]["legal_name"] or "No name given")
+    st.subheader("Audit trail")
+    st.table({"Time": [e["time"] for e in run["log"]], "Who": [e["who"] for e in run["log"]],
+              "What happened": [e["what"] for e in run["log"]]})
+    if run["decision"].status == "NOT DECIDED":
+        st.error("This run stopped before a decision, so nothing was approved. Run the vendor again.")
+        return
+    st.subheader("What the agent did")
+    redraw_run(run)
+    show_result(run)
+
+
 # ---------- the page ----------
+def run_page():
+    form, files = receive()
+    ready = len(files) == len(DOC_LABELS)
+    if not ready:
+        st.info("Attach all three documents to run the agent.")
+    if st.button("Run agent", type="primary", disabled=not ready):
+        forget_run()
+        st.subheader("Live run")
+        run = run_agent(form, files)
+        if run:
+            st.session_state["run"] = run
+            show_result(run)
+    elif "run" in st.session_state:
+        st.subheader("Live run")
+        redraw_run(st.session_state["run"])
+        show_result(st.session_state["run"])
+
+
 st.set_page_config(page_title="PS-2 · Vendor Onboarding Agent", page_icon="🗂️", layout="wide")
 st.title("PS-2 · Vendor Onboarding Agent")
 st.write("Do all these documents belong to the same business?")
@@ -327,23 +437,18 @@ st.caption("Fictional vendors and specimen documents only. GSTINs are checked ag
 
 st.session_state.setdefault("rules", [])
 st.session_state.setdefault("next_rule", 1)
+st.session_state.setdefault("history", [])
 st.session_state.setdefault("submissions", json.loads((HERE / "earlier_submissions.json").read_text()))
+for key in ("source", "sample"):  # keep the chosen vendor while the dashboard is open
+    if key in st.session_state:
+        st.session_state[key] = st.session_state[key]
 
-form, files = receive()
-ready = len(files) == len(DOC_LABELS)
-if not ready:
-    st.info("Attach all three documents to run the agent.")
-
-if st.button("Run agent", type="primary", disabled=not ready):
-    forget_run()
-    st.subheader("Live run")
-    run = run_agent(form, files)
-    if run:
-        st.session_state["run"] = run
-        show_result(run)
-elif "run" in st.session_state:
-    st.subheader("Live run")
-    redraw_run(st.session_state["run"])
-    show_result(st.session_state["run"])
+page = st.radio("Page", ["Run agent", "Dashboard"], horizontal=True, label_visibility="collapsed", key="page",
+                on_change=open_run, args=(None,))
+st.divider()
+if page == "Dashboard":
+    dashboard()
+else:
+    run_page()
 
 rules_panel()  # drawn last, so it shows what just happened
