@@ -17,7 +17,7 @@ class Check:
     passed: bool
     detail: str
     # If this check fails: who acts next, and what do we ask the vendor for?
-    owner: str = "vendor"   # "vendor", "reviewer" or "reject"
+    owner: str = "vendor"   # "vendor", "reviewer", "stop" (reviewer, before anything else) or "reject"
     fix: str = ""
     question: str = ""      # what we ask our reviewer, if it needs judgment
     learnable: bool = False  # may a learned rule answer this question next time?
@@ -101,7 +101,9 @@ def check_documents(form, docs, registry):
         add(name, False, f"Mock registry says this registration is {record['status']}",
             "Your GST registration is not active. You can apply again once it is.", owner="reject")
     else:
-        same = clean_name(record["legal_name"]) == clean_name(docs["gst_certificate"]["legal_name"])
+        on_certificate = clean_name(docs["gst_certificate"]["legal_name"])
+        # A missing name is already requested by "Nothing is missing".
+        same = not on_certificate or on_certificate == clean_name(record["legal_name"])
         add(name, same, f"Mock registry: {record['legal_name']}, {record['status']}", "", owner="reviewer",
             question="The registry and the certificate show different legal names. Is this the same business?")
     return results
@@ -183,10 +185,14 @@ def decide(checks):
             return Decision("APPROVED", "Ready to pay",
                             [f"{len(checks) - len(cleared)} of {len(checks)} checks passed"] + cleared)
         return Decision("APPROVED", "Ready to pay", [f"All {len(checks)} checks passed"])
-    reasons = [f"Failed check: \"{c.name}\" ({c.detail})" for c in failed]
+    # Leave out checks that failed only because something else is missing.
+    main = [c for c in failed if c.fix or c.question] or failed
+    reasons = [f"Failed check: \"{c.name}\" ({c.detail})" for c in main]
     owners = {c.owner for c in failed}
     if "reject" in owners:
         return Decision("REJECTED", "Case closed", reasons)
+    if "stop" in owners:  # possible payment fraud, so a human looks before we ask the vendor anything
+        return Decision("PENDING", "Waiting for our reviewer", reasons)
     if "vendor" in owners:  # no point asking a reviewer until the vendor has fixed their part
         return Decision("PENDING", "Waiting for the vendor", reasons)
     return Decision("PENDING", "Waiting for our reviewer", reasons)
@@ -200,9 +206,21 @@ REVIEW_CHOICES = {
 }
 
 
-def apply_review(choice, reason):
-    """The reviewer's decision replaces the agent's, and their reason is kept."""
+def open_questions(checks):
+    """What the reviewer still has to answer."""
+    return [c for c in checks if not c.passed and not c.cleared_by and c.owner in ("reviewer", "stop")]
+
+
+def apply_review(choice, reason, checks):
+    """The reviewer answers the agent's questions, and their note is kept."""
     status, next_step = REVIEW_CHOICES[choice]
+    if status == "APPROVED":
+        # Approving answers our questions only. Anything the vendor must fix is still open.
+        for c in open_questions(checks):
+            c.cleared_by = f"Our reviewer approved \"{c.name}\""
+        decision = decide(checks)
+        if decision.status != "APPROVED":
+            return decision
     return Decision(status, next_step, [f"Reviewer's note: {reason}"])
 
 

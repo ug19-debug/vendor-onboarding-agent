@@ -8,13 +8,14 @@ from reportlab.lib.pagesizes import A5, landscape
 from reportlab.pdfgen import canvas
 
 from checks import gstin_check_character
+from memory import remember
 
 HERE = Path(__file__).parent
 
 
 def make_pdf(path, title, rows):
     width, height = landscape(A5)
-    c = canvas.Canvas(str(path), pagesize=(width, height))
+    c = canvas.Canvas(str(path), pagesize=(width, height), invariant=1)  # same input, same file
     c.setTitle(f"SPECIMEN {title}")
     c.saveState()
     c.translate(width / 2, height / 2)
@@ -51,7 +52,7 @@ registry = {}
 
 
 def make_company(folder, name, short_name, trade_name, state_code, state, city, pan, account, holder=None,
-                 status="Active"):
+                 status="Active", certificate_name=True):
     """A company vendor. Pass holder to put the bank account in someone else's name."""
     gstin = state_code + pan + "1Z"
     gstin += gstin_check_character(gstin)
@@ -61,14 +62,15 @@ def make_company(folder, name, short_name, trade_name, state_code, state, city, 
         form={"legal_name": short_name, "pan": pan, "gstin": gstin, "account_number": account,
               "ifsc": "SPEC0000001"},
         # The certificate always says Active. Only the registry knows about a cancellation.
-        gst=[("Legal name", name), ("Trade name", trade_name), ("GSTIN", gstin), ("Status", "Active"),
-             ("State", state)],
+        gst=([("Legal name", name)] if certificate_name else [])
+            + [("Trade name", trade_name), ("GSTIN", gstin), ("Status", "Active"), ("State", state)],
         pan=[("Name", name.upper()), ("PAN", pan)],
         bank=[("Bank", f"Specimen Bank, {city}"),
               ("Account holder", holder or name.upper().replace("PRIVATE LIMITED", "PVT LTD")),
               ("Account number", spaced), ("IFSC", "SPEC0000001")],
     )
     registry[gstin] = {"legal_name": name, "status": status}
+    return gstin
 
 
 # The PAN's 4th letter is C for a company. The 5th is the first letter of its name.
@@ -110,4 +112,15 @@ make_proprietor("2y_after_learning", "Priya Nair", "Nair Stationery", "32", "Ker
 make_company("2y_company_trade_name", "Godavari Foods Private Limited", "Godavari Foods Pvt. Ltd.",
              "Godavari Fresh", "37", "Andhra Pradesh", "Vijayawada", "AAACG0000G", "000088881111",
              holder="GODAVARI FRESH")
+# Scenario 4. First the certificate has no legal name, so we ask for a clearer copy.
+# The vendor sends a perfect certificate, but the bank account number has changed too.
+coral = ("Coral Printing Services Private Limited", "Coral Printing Services Pvt. Ltd.", "Coral Prints",
+         "33", "Tamil Nadu", "Chennai", "AABCC0000C")
+make_company("4a_first_submission", *coral, "000077771111", certificate_name=False)
+gstin = make_company("4b_quiet_change", *coral, "000099992222")
+# The first submission is already on file, so 4b works even if nobody runs 4a first.
+earlier = {gstin: remember({"account_number": "000077771111", "ifsc": "SPEC0000001",
+                            "account_holder": "CORAL PRINTING SERVICES PVT LTD"},
+                           "26 Dec 2026", "Send a clearer copy of the GST certificate.")}
+(HERE / "earlier_submissions.json").write_text(json.dumps(earlier, indent=2))
 (HERE / "mock_registry.json").write_text(json.dumps(registry, indent=2))

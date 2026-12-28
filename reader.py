@@ -6,6 +6,7 @@ It never decides anything: checks.py does that. When learning, it only warns if 
 reviewer's note sounds like a one-time exception, which shouldn't become a rule.
 """
 import io
+import json
 from typing import Literal, Optional
 
 from google import genai
@@ -28,7 +29,7 @@ DocType = Literal["gst_certificate", "pan", "bank_proof", "other"]
 
 class GstCertificate(BaseModel):
     document_type: DocType = Field(description="What this document actually is.")
-    legal_name: Optional[str] = Field(description="Legal name of the business.")
+    legal_name: Optional[str] = Field(description="Value labelled Legal name. Null if there is no legal name, even if a trade name is shown.")
     trade_name: Optional[str] = Field(description="Trade name of the business.")
     gstin: Optional[str] = Field(description="15-character GSTIN.")
 
@@ -114,8 +115,13 @@ def ask_ai(schema, prompt, keys, pdf=None, text=None):
             continue  # no key for this company, so skip it
         ask = ask_gemini if company == "gemini" else ask_groq
         try:
-            return schema.model_validate_json(ask(model, schema, prompt, pdf, text, keys[company])), model
-        except ValidationError:
+            answer = json.loads(ask(model, schema, prompt, pdf, text, keys[company]))
+            # Some models leave out a missing field instead of returning null. Treat both as missing.
+            for name, info in schema.model_fields.items():
+                if info.annotation == Optional[str]:
+                    answer.setdefault(name, None)
+            return schema.model_validate(answer), model
+        except (ValidationError, ValueError, AttributeError):  # not JSON, or not the fields we asked for
             problems.append(f"{model}: the answer was not in the expected format")
         except ReadError as e:
             problems.append(f"{model}: {e}")

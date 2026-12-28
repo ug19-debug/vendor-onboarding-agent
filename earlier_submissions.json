@@ -1,0 +1,16 @@
+{
+  "33AABCC0000C1ZY": {
+    "when": "26 Dec 2026",
+    "asked_for": "Send a clearer copy of the GST certificate.",
+    "fingerprints": {
+      "account_number": "7b31094090dcf4951a080ded2929fcdac625ebb27b22d59c73b76374747db51c",
+      "ifsc": "d30797034d2c2f3f1b4ce831406436e006a83dc19ec877154c3741bb742da46e",
+      "account_holder": "eeb2d9557c2b802ae0bc5809a9a82f16f0546078e967e0bb2540057a96156299"
+    },
+    "shown": {
+      "account_number": "ends in 1111",
+      "ifsc": "SPEC0000001",
+      "account_holder": "CORAL PRINTING SERVICES PVT LTD"
+    }
+  }
+}

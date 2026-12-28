@@ -6,7 +6,7 @@ The reviewer can loosen it, and nothing is used until they approve it.
 
 A learned rule can only answer a question the agent would otherwise ask our reviewer
 (a check marked "learnable"). It can never clear something the vendor must fix,
-a rejected vendor, or a check that isn't marked learnable.
+a rejected vendor, or a changed bank account.
 """
 from dataclasses import dataclass, field
 

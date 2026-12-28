@@ -7,7 +7,8 @@ from pathlib import Path
 import streamlit as st
 
 from checks import (DOC_LABELS, HOLDER_TYPES, REVIEW_CHOICES, apply_review, check_documents, clean_id,
-                    compare_documents, decide, vendor_message)
+                    compare_documents, decide, open_questions, vendor_message)
+from memory import complete, look_back, remember
 from reader import ReadError, one_time_words, read_document
 from rules import CONDITIONS, VENDOR_TYPES, Rule, apply_rules, facts_about, propose_conditions
 
@@ -18,6 +19,8 @@ SAMPLES = {
     "Scenario 2, after learning: Another shop's name (Nair Stationery)": "2y_after_learning",
     "Scenario 2, after learning: A company's trade name (Godavari Foods)": "2y_company_trade_name",
     "Scenario 3: Company with a personal account (ABC Interiors)": "3_personal_account",
+    "Scenario 4, first submission: Unclear certificate (Coral Printing)": "4a_first_submission",
+    "Scenario 4, resubmission: Bank account quietly changed (Coral Printing)": "4b_quiet_change",
     "Extra test: Same surname, different person (Sharma Hardware)": "2x_same_surname",
     "Extra test: Nearly identical shop name (Mehta Electricals)": "2x_similar_shop",
     "Extra test: Cancelled GST registration (Deccan Paper)": "x_cancelled_gst",
@@ -81,7 +84,7 @@ def show_rules_used(notes):
     if not notes:
         return
     used = any(outcome == "used" for outcome, _, _ in notes)
-    label = "5. Learned rules: question answered" if used else "5. Learned rules: none apply, so ask a human"
+    label = "6. Learned rules: question answered" if used else "6. Learned rules: none apply, so ask a human"
     with st.status(label, state="complete", expanded=True):
         for outcome, _, words in notes:
             st.write(f"{'🧠' if outcome == 'used' else '➖'} {words}")
@@ -127,16 +130,37 @@ def run_agent(form, files):
         compared = compare_documents(form, docs)
         show_checks(box, "4. Compare", compared)
 
+    vendor_id = clean_id(form["gstin"])
+    earlier = st.session_state["submissions"].get(vendor_id)
+    with st.status("5. Look back", expanded=True) as box:
+        looked_back = [look_back(docs["bank_proof"], earlier)]
+        show_checks(box, "5. Look back", looked_back)
+    checks = checked + compared + looked_back
+
     facts = facts_about(docs, registry)
-    notes = apply_rules(checked + compared, facts, st.session_state["rules"])
+    notes = apply_rules(checks, facts, st.session_state["rules"])
     for outcome, rule, _ in notes:
         if outcome == "used":
             rule.used_for.append(form["legal_name"])
     show_rules_used(notes)
 
-    return {"id": str(started), "form": form, "reads": reads, "docs": docs, "checked": checked,
-            "compared": compared, "facts": facts, "notes": notes, "lesson": None, "decision": decide(checked + compared), "review": None,
+    run = {"id": str(started), "form": form, "reads": reads, "docs": docs, "checked": checked,
+            "compared": compared, "looked_back": looked_back, "checks": checks, "vendor_id": vendor_id,
+            "earlier": earlier, "facts": facts, "notes": notes, "lesson": None, "decision": decide(checks), "review": None,
             "read_seconds": read_seconds, "seconds": time.time() - started}
+    remember_submission(run)
+    return run
+
+
+def remember_submission(run):
+    """Keep the bank details for next time, but never replace them while a change is unresolved.
+    Otherwise a fraudster could just submit twice."""
+    unresolved = any(c.owner == "stop" for c in open_questions(run["checks"]))
+    if unresolved or not complete(run["docs"]["bank_proof"]):
+        return
+    asked_for = " ".join(c.fix for c in run["checks"] if not c.passed and c.fix)
+    st.session_state["submissions"][run["vendor_id"]] = remember(
+        run["docs"]["bank_proof"], "the last submission", asked_for)
 
 
 def redraw_run(run):
@@ -146,7 +170,7 @@ def redraw_run(run):
     with st.status(f"2. Read: 3 documents read in {run['read_seconds']:.1f}s", state="complete"):
         for kind, item in run["reads"].items():
             show_read(kind, item)
-    for label, key in (("3. Check", "checked"), ("4. Compare", "compared")):
+    for label, key in (("3. Check", "checked"), ("4. Compare", "compared"), ("5. Look back", "looked_back")):
         with st.status(label) as box:
             show_checks(box, label, run[key])
     show_rules_used(run["notes"])
@@ -157,9 +181,15 @@ def review_screen(run):
     st.subheader("Review needed")
     st.caption("In this demo, you play the reviewer.")
     docs = run["docs"]
-    for c in run["checked"] + run["compared"]:
-        if not c.passed:
-            st.info(f"**Why the agent stopped:** {c.question}")
+    questions = open_questions(run["checks"])
+    bank_changed = any(c.owner == "stop" for c in questions)
+    for c in questions:
+        st.info(f"**Why the agent stopped:** {c.question}")
+    if bank_changed:
+        bank, before = docs["bank_proof"], run["earlier"]["shown"]
+        st.table({"Bank detail": ["Account number", "IFSC", "Account holder"],
+                  "Before": [before["account_number"], before["ifsc"], before["account_holder"]],
+                  "Now": ["ends in " + clean_id(bank["account_number"])[-4:], bank["ifsc"], bank["account_holder"]]})
 
     letter = clean_id(docs["pan"]["pan"])[3:4]
     st.table({
@@ -176,14 +206,26 @@ def review_screen(run):
     needs_request = choice == "Ask the vendor for something"
     if needs_request:
         request = st.text_input("What should we ask the vendor for? (the vendor will see this)", key=f"ask{run['id']}")
+    called = True
+    if bank_changed and choice == "Approve this vendor":
+        called = st.checkbox("I called a number already on file and the vendor confirmed the new account",
+                             key=f"called{run['id']}")
     if st.button("Submit decision", type="primary"):
-        if not choice or not reason.strip() or (needs_request and not request.strip()):
+        if not called:
+            st.error("A changed bank account can only be approved after a call to a number already on file.")
+        elif not choice or not reason.strip() or (needs_request and not request.strip()):
             st.error("Choose a decision and fill in every box before submitting.")
         else:
             run["review"] = {"choice": choice, "reason": reason.strip(), "request": request.strip()}
-            run["decision"] = apply_review(choice, reason.strip())
-            open_checks = [c for c in run["checked"] + run["compared"] if not c.passed]
-            if run["decision"].status == "APPROVED" and all(c.learnable for c in open_checks):
+            run["decision"] = apply_review(choice, reason.strip(), run["checks"])
+            on_file = st.session_state["submissions"].get(run["vendor_id"])
+            if on_file and request:
+                on_file["asked_for"] = request.strip()
+            if choice == "Approve this vendor":
+                remember_submission(run)  # a confirmed new account becomes the one on file
+            if bank_changed:
+                run["lesson"] = {"status": "Nothing learned. A changed bank account goes to a human every time."}
+            elif run["decision"].status == "APPROVED" and all(c.learnable for c in questions):
                 lesson = {"status": "open", "one_time": None, "note_checked": True}
                 with st.spinner("Preparing what the agent can learn"):
                     try:
@@ -247,9 +289,9 @@ def rules_panel():
                     rules.remove(rule)
                     st.rerun()
         st.caption("Rules can only answer questions the agent would ask a human. They can't clear anything "
-                   "the vendor must fix, or a rejected vendor.")
+                   "the vendor must fix, a rejected vendor, or a changed bank account.")
         if st.button("Reset demo"):
-            for key in ("rules", "next_rule", "run"):
+            for key in ("rules", "next_rule", "run", "submissions"):
                 st.session_state.pop(key, None)
             st.rerun()
         st.caption("Rules last for this browser session only.")
@@ -268,7 +310,7 @@ def show_result(run):
 
     st.subheader("Message to the vendor")
     st.caption("Draft only. This demo doesn't send emails.")
-    message = vendor_message(run["form"]["legal_name"], decision, run["checked"] + run["compared"],
+    message = vendor_message(run["form"]["legal_name"], decision, run["checks"],
                              review["request"] if review else "")
     st.code(message, language=None, wrap_lines=True)
     used_rule = any(outcome == "used" for outcome, _, _ in run["notes"])
@@ -285,6 +327,7 @@ st.caption("Fictional vendors and specimen documents only. GSTINs are checked ag
 
 st.session_state.setdefault("rules", [])
 st.session_state.setdefault("next_rule", 1)
+st.session_state.setdefault("submissions", json.loads((HERE / "earlier_submissions.json").read_text()))
 
 form, files = receive()
 ready = len(files) == len(DOC_LABELS)
