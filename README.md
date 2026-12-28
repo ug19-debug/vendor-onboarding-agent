@@ -4,7 +4,9 @@
 
 Before a company pays a new vendor, someone has to check that the business is real and that the bank account belongs to it. Different names don't always mean fraud, and matching names don't always mean it's safe. This agent reads a vendor's documents, decides **approved, pending or rejected** with reasons, asks a human when it's unsure, and learns from the answer.
 
-Built by Udish for the Zamp AI Solutions Analyst case study.
+**Live app: https://udish-zamp-ps2.streamlit.app**
+
+Built by Udish as a candidate submission for the Zamp AI Solutions Analyst case study. This is not an official Zamp product.
 
 ## How it works
 
@@ -24,7 +26,7 @@ Built by Udish for the Zamp AI Solutions Analyst case study.
 
 ## Try it
 
-Pick a sample vendor and click **Run agent**. Run them in this order, without refreshing the page:
+Open the [live app](https://udish-zamp-ps2.streamlit.app), pick a sample vendor and click **Run agent**. Run them in this order, without refreshing the page:
 
 | Sample | What it shows | Result |
 | --- | --- | --- |
