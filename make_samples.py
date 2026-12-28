@@ -79,4 +79,35 @@ make_company("3_personal_account", "ABC Interiors Private Limited", "ABC Interio
              holder="RAMESH KUMAR SHARMA")
 make_company("x_cancelled_gst", "Deccan Paper Supplies Private Limited", "Deccan Paper Supplies Pvt. Ltd.",
              "Deccan Paper", "27", "Maharashtra", "Pune", "AAHCD0000D", "000055556666", status="Cancelled")
+
+
+def make_proprietor(folder, owner, shop, state_code, state, city, pan, account, holder):
+    """One person trading under a shop name. The PAN and legal name are the owner's."""
+    gstin = state_code + pan + "1Z"
+    gstin += gstin_check_character(gstin)
+    spaced = " ".join(account[i:i + 4] for i in range(0, len(account), 4))
+    make_vendor(
+        folder,
+        form={"legal_name": owner, "pan": pan, "gstin": gstin, "account_number": account, "ifsc": "SPEC0000001"},
+        gst=[("Legal name", owner), ("Trade name", shop), ("GSTIN", gstin), ("Status", "Active"), ("State", state)],
+        pan=[("Name", owner.upper()), ("PAN", pan)],
+        bank=[("Bank", f"Specimen Bank, {city}"), ("Account holder", holder.upper()),
+              ("Account number", spaced), ("IFSC", "SPEC0000001")],
+    )
+    registry[gstin] = {"legal_name": owner, "status": "Active"}
+
+
+# The PAN's 4th letter is P for a person. The 5th is the first letter of the surname.
+make_proprietor("2_shop_name", "Ramesh Kumar Sharma", "Sharma Traders", "08", "Rajasthan", "Jaipur",
+                "AARPS0000R", "000077778888", holder="Sharma Traders")
+make_proprietor("2x_same_surname", "Anil Sharma", "Sharma Hardware", "07", "Delhi", "Delhi",
+                "AAAPS0000A", "000099991111", holder="Sunita Sharma")
+make_proprietor("2x_similar_shop", "Arjun Mehta", "Mehta Electricals", "24", "Gujarat", "Ahmedabad",
+                "AAAPM0000A", "000022223333", holder="Mehta Electronics")
+# These two test what the agent learned from Sharma Traders.
+make_proprietor("2y_after_learning", "Priya Nair", "Nair Stationery", "32", "Kerala", "Kochi",
+                "AAAPN0000P", "000044446666", holder="Nair Stationery")
+make_company("2y_company_trade_name", "Godavari Foods Private Limited", "Godavari Foods Pvt. Ltd.",
+             "Godavari Fresh", "37", "Andhra Pradesh", "Vijayawada", "AAACG0000G", "000088881111",
+             holder="GODAVARI FRESH")
 (HERE / "mock_registry.json").write_text(json.dumps(registry, indent=2))

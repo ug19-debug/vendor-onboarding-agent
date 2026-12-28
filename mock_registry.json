@@ -10,5 +10,25 @@
   "27AAHCD0000D1ZI": {
     "legal_name": "Deccan Paper Supplies Private Limited",
     "status": "Cancelled"
+  },
+  "08AARPS0000R1Z9": {
+    "legal_name": "Ramesh Kumar Sharma",
+    "status": "Active"
+  },
+  "07AAAPS0000A1ZR": {
+    "legal_name": "Anil Sharma",
+    "status": "Active"
+  },
+  "24AAAPM0000A1Z1": {
+    "legal_name": "Arjun Mehta",
+    "status": "Active"
+  },
+  "32AAAPN0000P1Z8": {
+    "legal_name": "Priya Nair",
+    "status": "Active"
+  },
+  "37AAACG0000G1ZF": {
+    "legal_name": "Godavari Foods Private Limited",
+    "status": "Active"
   }
 }

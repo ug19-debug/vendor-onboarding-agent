@@ -1,4 +1,4 @@
-"""STEPS 3, 4, 6 and 9: CHECK, COMPARE, DECIDE, REPLY. Plain rules, no AI.
+"""STEPS 3, 4, 6, 7 and 9: CHECK, COMPARE, DECIDE, REVIEW, REPLY. Plain rules, no AI.
 
 The same input always gives the same decision, and every decision has reasons.
 """
@@ -19,6 +19,9 @@ class Check:
     # If this check fails: who acts next, and what do we ask the vendor for?
     owner: str = "vendor"   # "vendor", "reviewer" or "reject"
     fix: str = ""
+    question: str = ""      # what we ask our reviewer, if it needs judgment
+    learnable: bool = False  # may a learned rule answer this question next time?
+    cleared_by: str = ""     # the learned rule that answered it
 
 
 # ---------- small helpers ----------
@@ -59,8 +62,8 @@ def valid_gstin(gstin):
 def check_documents(form, docs, registry):
     results = []
 
-    def add(name, passed, detail, fix, owner="vendor"):
-        results.append(Check("Check", name, bool(passed), detail, owner, fix))
+    def add(name, passed, detail, fix, owner="vendor", question=""):
+        results.append(Check("Check", name, bool(passed), detail, owner, fix, question))
 
     missing = [f"form {k.replace('_', ' ')}" for k, v in form.items() if not (v or "").strip()]
     for kind, fields in docs.items():
@@ -99,11 +102,42 @@ def check_documents(form, docs, registry):
             "Your GST registration is not active. You can apply again once it is.", owner="reject")
     else:
         same = clean_name(record["legal_name"]) == clean_name(docs["gst_certificate"]["legal_name"])
-        add(name, same, f"Mock registry: {record['legal_name']}, {record['status']}", "", owner="reviewer")
+        add(name, same, f"Mock registry: {record['legal_name']}, {record['status']}", "", owner="reviewer",
+            question="The registry and the certificate show different legal names. Is this the same business?")
     return results
 
 
 # ---------- step 4: do the documents describe the same business? ----------
+def check_bank_name(pan, gst, bank):
+    """The heart of the project: does this bank account belong to this vendor?"""
+    holder, legal, trade = bank["account_holder"], gst["legal_name"], gst["trade_name"]
+    is_person = clean_id(pan["pan"])[3:4] == "P"
+    matches_legal = bool(clean_name(holder)) and clean_name(holder) == clean_name(legal)
+    matches_trade = bool(clean_name(holder)) and clean_name(holder) == clean_name(trade)
+
+    check = Check("Compare", "Bank account belongs to the vendor", matches_legal,
+                  f"Bank: {holder or 'missing'} | GST legal name: {legal or 'missing'} | "
+                  f"GST trade name: {trade or 'none'}")
+    if matches_legal or not (holder and legal):
+        return check  # passed, or a missing name that "Nothing is missing" already asks for
+
+    if matches_trade:
+        # Scenario 2: the names differ, but the GST certificate links them. This needs judgment,
+        # and it is the only question a learned rule may answer.
+        check.owner, check.learnable = "reviewer", True
+        kind = "a person" if is_person else "a company or firm, not a person"
+        check.question = (f"The bank account is in the trade name ({trade}), not the legal name ({legal}). "
+                          f"The GST certificate shows both names. The PAN belongs to {kind}. "
+                          "Is this account acceptable?")
+        return check
+
+    # Scenario 3, or a name we can't link to the vendor at all: the vendor must fix it.
+    allowed = f"{legal} or {trade}" if is_person and trade else legal
+    check.fix = (f"Send bank proof for an account in the name of {allowed}. "
+                 f"The account you sent is in the name of {holder}.")
+    return check
+
+
 def compare_documents(form, docs):
     results = []
 
@@ -119,13 +153,7 @@ def compare_documents(form, docs):
     same("PAN and GST certificate names match", clean_name, "PAN", pan["name"], "GST", gst["legal_name"],
          "Send a PAN and GST certificate in the same legal name.")
 
-    # One person can trade under a shop name, so a person's mismatch needs a human (scenario 2).
-    # A company is separate from its owners, so its money must go to the company's own account (scenario 3).
-    is_person = clean_id(pan["pan"])[3:4] == "P"
-    same("Bank account belongs to the vendor", clean_name, "Bank", bank["account_holder"], "GST", gst["legal_name"],
-         f"Send bank proof for an account in the name of {gst['legal_name']}. "
-         f"The account you sent is in the name of {bank['account_holder']}.",
-         owner="reviewer" if is_person else "vendor")
+    results.append(check_bank_name(pan, gst, bank))
 
     same("PAN matches the form", clean_id, "Form", form["pan"], "PAN", pan["pan"],
          "The PAN on your form and document differ. Tell us which is correct.")
@@ -148,28 +176,48 @@ class Decision:
 
 def decide(checks):
     """Approve only when every check passes. If several fail, the most serious one wins."""
-    failed = [c for c in checks if not c.passed]
+    failed = [c for c in checks if not c.passed and not c.cleared_by]
     if checks and not failed:
+        cleared = [c.cleared_by for c in checks if c.cleared_by]
+        if cleared:
+            return Decision("APPROVED", "Ready to pay",
+                            [f"{len(checks) - len(cleared)} of {len(checks)} checks passed"] + cleared)
         return Decision("APPROVED", "Ready to pay", [f"All {len(checks)} checks passed"])
     reasons = [f"Failed check: \"{c.name}\" ({c.detail})" for c in failed]
     owners = {c.owner for c in failed}
     if "reject" in owners:
         return Decision("REJECTED", "Case closed", reasons)
-    if "reviewer" in owners:
-        return Decision("PENDING", "Waiting for our reviewer", reasons)
-    return Decision("PENDING", "Waiting for the vendor", reasons)
+    if "vendor" in owners:  # no point asking a reviewer until the vendor has fixed their part
+        return Decision("PENDING", "Waiting for the vendor", reasons)
+    return Decision("PENDING", "Waiting for our reviewer", reasons)
+
+
+# ---------- step 7: ask a human ----------
+REVIEW_CHOICES = {
+    "Approve this vendor": ("APPROVED", "Approved by our reviewer"),
+    "Ask the vendor for something": ("PENDING", "Waiting for the vendor"),
+    "Reject this vendor": ("REJECTED", "Rejected by our reviewer"),
+}
+
+
+def apply_review(choice, reason):
+    """The reviewer's decision replaces the agent's, and their reason is kept."""
+    status, next_step = REVIEW_CHOICES[choice]
+    return Decision(status, next_step, [f"Reviewer's reason: {reason}"])
 
 
 # ---------- step 9: reply ----------
-def vendor_message(vendor, decision, checks):
-    """Built from fixed text, so it can only ask for what actually failed."""
+def vendor_message(vendor, decision, checks, request=""):
+    """Built from fixed text, so it can only ask for what actually failed.
+
+    request is what a reviewer wants from the vendor. Their private reason is never included."""
     if decision.status == "APPROVED":
         body = "Your onboarding is complete. No action is needed."
     elif decision.next_step == "Waiting for our reviewer":
         body = "Our team is reviewing your documents. No action is needed for now, and we'll contact you if it is."
     else:
-        fixes = "\n".join(f"- {c.fix}" for c in checks if not c.passed and c.fix)
+        fixes = f"- {request}" if request else "\n".join(f"- {c.fix}" for c in checks if not c.passed and c.fix)
         intro = ("We can't onboard you at the moment." if decision.status == "REJECTED"
                  else "We need the following before we can finish your onboarding:")
-        body = f"{intro}\n\n{fixes}"
+        body = f"{intro}\n\n{fixes}".strip()
     return f"Hello {vendor or 'there'},\n\n{body}\n\nVendor Onboarding Team"
