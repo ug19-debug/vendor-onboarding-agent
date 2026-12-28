@@ -8,8 +8,8 @@ import streamlit as st
 
 from checks import (DOC_LABELS, HOLDER_TYPES, REVIEW_CHOICES, apply_review, check_documents, clean_id,
                     compare_documents, decide, vendor_message)
-from reader import ReadError, draft_rule, read_document
-from rules import CONDITIONS, Rule, apply_rules, facts_about
+from reader import ReadError, one_time_words, read_document
+from rules import CONDITIONS, VENDOR_TYPES, Rule, apply_rules, facts_about, propose_conditions
 
 HERE = Path(__file__).parent
 SAMPLES = {
@@ -127,14 +127,15 @@ def run_agent(form, files):
         compared = compare_documents(form, docs)
         show_checks(box, "4. Compare", compared)
 
-    notes = apply_rules(checked + compared, facts_about(docs, registry), st.session_state["rules"])
+    facts = facts_about(docs, registry)
+    notes = apply_rules(checked + compared, facts, st.session_state["rules"])
     for outcome, rule, _ in notes:
         if outcome == "used":
             rule.used_for.append(form["legal_name"])
     show_rules_used(notes)
 
     return {"id": str(started), "form": form, "reads": reads, "docs": docs, "checked": checked,
-            "compared": compared, "notes": notes, "draft": None, "decision": decide(checked + compared), "review": None,
+            "compared": compared, "facts": facts, "notes": notes, "lesson": None, "decision": decide(checked + compared), "review": None,
             "read_seconds": read_seconds, "seconds": time.time() - started}
 
 
@@ -170,7 +171,7 @@ def review_screen(run):
     # The run id in each key gives every vendor a fresh, empty review.
     choice = st.selectbox("Your decision", list(REVIEW_CHOICES), index=None, placeholder="Choose a decision",
                           key=f"choice{run['id']}")
-    reason = st.text_area("Reason for your decision (internal, the vendor won't see this)", key=f"reason{run['id']}")
+    reason = st.text_area("Note for the record (internal, the vendor won't see this)", key=f"reason{run['id']}")
     request = ""
     needs_request = choice == "Ask the vendor for something"
     if needs_request:
@@ -183,42 +184,39 @@ def review_screen(run):
             run["decision"] = apply_review(choice, reason.strip())
             open_checks = [c for c in run["checked"] + run["compared"] if not c.passed]
             if run["decision"].status == "APPROVED" and all(c.learnable for c in open_checks):
-                with st.spinner("AI is looking for a reusable rule in your reason"):
+                lesson = {"status": "open", "one_time": None, "note_checked": True}
+                with st.spinner("Preparing what the agent can learn"):
                     try:
-                        quotes, model = draft_rule(reason.strip(), ai_keys())
-                        run["draft"] = {"quotes": quotes, "model": model, "problem": "", "status": "open"}
-                    except ReadError as problem:
-                        run["draft"] = {"quotes": {}, "model": "", "problem": str(problem), "status": "open"}
+                        lesson["one_time"] = one_time_words(reason.strip(), ai_keys())
+                    except ReadError:
+                        lesson["note_checked"] = False
+                run["lesson"] = lesson
             st.rerun()
 
 
 # ---------- step 8: learn ----------
 def learning_screen(run):
-    """AI proposes, the human corrects and approves. Nothing is learned before that."""
-    draft = run["draft"]
+    """The decision teaches the agent. The human can loosen the rule, and must approve it."""
+    lesson = run["lesson"]
     st.subheader("Teach the agent")
-    if draft["status"] != "open":
-        st.info(draft["status"])
+    if lesson["status"] != "open":
+        st.info(lesson["status"])
         return
-    if draft["problem"]:
-        st.warning(f"The AI couldn't draft a rule. Tick the conditions yourself, or skip. ({draft['problem']})")
-    elif not draft["quotes"]:
-        st.warning("Your reason approves this vendor, but doesn't say when it's safe to do the same again. "
-                   "Tick the conditions that matter, or skip.")
-    else:
-        st.write("From your reason, the AI proposes this rule. Correct it if needed. "
-                 "**It isn't used until you approve it.**")
+    if lesson["one_time"]:
+        st.warning(f"You wrote \"{lesson['one_time']}\". That sounds like a one-time exception, "
+                   "so you may not want to turn it into a rule.")
+    if not lesson["note_checked"]:
+        st.caption("The AI couldn't check your note for one-time exceptions. The rule below doesn't depend on it.")
 
+    st.write("You approved this vendor, so the agent proposes a rule from the facts of this case. "
+             "**It isn't used until you approve it.**")
     st.write("Next time, accept a bank account in the vendor's trade name **only if all of these are true:**")
-    chosen = []
-    for name, condition in CONDITIONS.items():
-        quote = draft["quotes"].get(name)
-        if st.checkbox(condition.label, value=bool(quote), key=f"{name}{run['id']}"):
-            chosen.append(name)
-        st.caption(f"You wrote: \"{quote}\"" if quote else "Not in your reason")
-    if chosen and "pan_is_person" not in chosen:
-        st.warning("Without the first condition, this rule would also cover **companies**, which are "
-                   "legally separate from their owners.")
+    chosen = [name for name in propose_conditions(run["facts"])
+              if st.checkbox(CONDITIONS[name], value=True, key=f"{name}{run['id']}")]
+    st.caption("All of these were true for this vendor. Untick one only if it doesn't matter.")
+    if chosen and not VENDOR_TYPES & set(chosen):
+        st.warning("Without the vendor type, this rule would cover **people and companies alike**. "
+                   "A company is legally separate from its owners.")
 
     left, right = st.columns(2)
     if left.button("Approve rule", type="primary", disabled=not chosen):
@@ -226,10 +224,10 @@ def learning_screen(run):
         number = st.session_state["next_rule"]
         st.session_state["next_rule"] += 1
         rules.append(Rule(number, chosen, run["form"]["legal_name"], run["review"]["reason"]))
-        draft["status"] = f"Rule {number} is active. Run another vendor to see the agent use it."
+        lesson["status"] = f"Rule {number} is active. Run another vendor to see the agent use it."
         st.rerun()
     if right.button("Don't learn from this"):
-        draft["status"] = "Nothing learned. The agent will ask again next time."
+        lesson["status"] = "Nothing learned. The agent will ask again next time."
         st.rerun()
 
 
@@ -243,7 +241,7 @@ def rules_panel():
             with st.container(border=True):
                 st.write(f"**Rule {rule.number}**")
                 st.write(rule.in_words() + ".")
-                st.caption(f"Learned from {rule.learned_from}: \"{rule.reason}\"")
+                st.caption(f"Learned from the decision on {rule.learned_from}. Note: \"{rule.reason}\"")
                 st.caption(f"Used for: {', '.join(rule.used_for) or 'no one yet'}")
                 if st.button("Delete rule", key=f"delete{rule.number}"):
                     rules.remove(rule)
@@ -265,7 +263,7 @@ def show_result(run):
     {"APPROVED": st.success, "PENDING": st.warning, "REJECTED": st.error}[decision.status](text)
     if decision.next_step == "Waiting for our reviewer":
         review_screen(run)
-    if run["draft"]:
+    if run["lesson"]:
         learning_screen(run)
 
     st.subheader("Message to the vendor")

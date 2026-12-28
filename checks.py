@@ -203,7 +203,7 @@ REVIEW_CHOICES = {
 def apply_review(choice, reason):
     """The reviewer's decision replaces the agent's, and their reason is kept."""
     status, next_step = REVIEW_CHOICES[choice]
-    return Decision(status, next_step, [f"Reviewer's reason: {reason}"])
+    return Decision(status, next_step, [f"Reviewer's note: {reason}"])
 
 
 # ---------- step 9: reply ----------
